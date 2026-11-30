@@ -9,11 +9,19 @@
  *         semitone a step of shape, as PWM takes them for its width): the sync sweep. MIX between the two as for
  *         every pair (OSC 2 alone at 127)
  *   SUB   OSC 1 a saw, OSC 2 a square an octave below it (detuned by DTN in cents as before): MIX (shown SUB) is the
- *         sub oscillator's level */
-static const char *const N_ANALOG_WAVE[] = {"SAW", "SQR", "TRI", "SIN", "PWM", "SYNC", "SUB"};
-enum { AW_SYNC = 5, AW_SUB = 6 };
+ *         sub oscillator's level
+ * WAVE SUPER (appended after SUB: WAVE 0..6 play as they always did) is a supersaw: seven band-limited saws, a centre
+ * one at the note and six around it at the JP-8000's uneven spacing (analog_render_s):
+ *   SUPER DTN (shown SPRD) spreads the six, up to about +-1.9 semitones for the outer pair at 127 (a curve: fine
+ *         below the middle, wide at the top); the SHP routings (ENV DEST / LFO DEST SHP, the matrix's SHP) add to it,
+ *         a step of shape a step of SPRD. MIX (shown SIDE) is the six side saws' level against the centre's. The six
+ *         start at random phases on each note (from the voice's age: reproducible), so stacked notes do not phase alike */
+static const char *const N_ANALOG_WAVE[] = {"SAW", "SQR", "TRI", "SIN", "PWM", "SYNC", "SUB", "SUPER"};
+enum { AW_SYNC = 5, AW_SUB = 6, AW_SUPER = 7 };
 static const param_desc_t ANALOG_SYNC = {"SYNC", F_INT, 0, 127, 10, 0, 0};   /* DTN's range and default */
 static const param_desc_t ANALOG_SUB = {"SUB", F_PCT, 0, 127, 64, 0, 0};      /* MIX's */
+static const param_desc_t ANALOG_SPRD = {"SPRD", F_PCT, 0, 127, 10, 0, 0};    /* DTN's */
+static const param_desc_t ANALOG_SIDE = {"SIDE", F_PCT, 0, 127, 64, 0, 0};    /* MIX's */
 
 /* the filter's TYPE (1.5, #104: track parameter P_FTYPE, EDIT > FILTER; ANALOG's 8 values are full): the SVF's
  * outputs (dsp.c tsvf_lp, written out here with the taps: Simper's trapezoidal state-variable filter), 0 LP the
@@ -38,17 +46,84 @@ static const param_desc_t *analog_desc(const track_t *t, uint32_t k)
         return &ANALOG_SYNC;
     if (k == 2u && t->p[P_E0] == AW_SUB)
         return &ANALOG_SUB;
+    if (k == 1u && t->p[P_E0] == AW_SUPER)
+        return &ANALOG_SPRD;
+    if (k == 2u && t->p[P_E0] == AW_SUPER)
+        return &ANALOG_SIDE;
     return 0;
 }
 
 static void analog_note_on(track_t *t, voice_t *v)
 {
-    (void)t;
     v->ph[1] = v->ph[0] + 0x40000000u;
     v->s[0] = v->s[1] = 0;                            /* filter */
     if (!v->s[2])
         v->s[2] = 0x1234567 + (int32_t)v->age;        /* noise state */
     v->s[3] = 0;                                      /* SYNC: no restart pending */
+    if (t->p[P_E0] == AW_SUPER) {                     /* the six side saws' phases: ph[1], ph[2], s[4..7] */
+        int32_t r = (int32_t)(0x2545F491u ^ (v->age * 0x9E3779B9u)), k;
+        if (!r)
+            r = 1;
+        v->ph[1] = noise32(&r);
+        v->ph[2] = noise32(&r);
+        for (k = 4; k < 8; k++)
+            v->s[k] = (int32_t)noise32(&r);
+    }
+}
+
+/* WAVE SUPER: the side saws' detune at full spread, of the note's frequency in 1/4096 (A. Szabo's measurements of
+ * the JP-8000 supersaw: -11.0 %, -6.3 %, -2.0 %, +2.0 %, +6.2 %, +10.7 %) */
+static const int16_t SUPER_OFS[6] = {-451, -258, -80, 82, 255, 440};
+
+/* WAVE SUPER: the centre saw at the note (ph[0]), six around it (ph[1], ph[2], s[4..7]); then noise, drive and the
+ * filter TYPE as analog_render_x */
+static __attribute__((noinline)) void analog_render_s(track_t *t, voice_t *v, int32_t *out, uint32_t n,
+                                                      const vmod_t *m)
+{
+    const int16_t *p = t->p;
+    uint32_t i, k;
+    int32_t sp = clamp(p[P_E1] + ((m->shape - (64 << 8)) >> 8), 0, 127);
+    int32_t dq = sp * 16 + ((sp * sp * sp) >> 10);  /* spread 0 .. 4032 (of 4096): linear low, cubic high */
+    int32_t mix = p[P_E2], noise = p[P_E3];
+    int32_t cut = (p[P_E4] << 8) + m->cutoff + (p[P_E7] * (v->pitch16 - 60 * 16) >> 4);
+    int32_t gc = 32767 - mix * 129, gs = mix * 48;  /* centre 1 .. 1/2, each side 0 .. ~0.19 */
+    int32_t drive = 32768 + p[P_E6] * 512;
+    int32_t nz = noise * 200, drv = p[P_E6];
+    uint32_t inc0 = m->inc, inc[6], ph[6], ph0 = v->ph[0];
+    int32_t ic1 = v->s[0], ic2 = v->s[1], nst = v->s[2];
+    uint32_t ft = (uint32_t)p[P_FTYPE];
+    int32_t fk = ANALOG_K(p[P_E5]);
+    tsvf_t flt;
+    for (k = 0; k < 6u; k++)
+        inc[k] = inc0 + (uint32_t)((int32_t)(inc0 >> 12) * ((SUPER_OFS[k] * dq) >> 12));
+    ph[0] = v->ph[1];
+    ph[1] = v->ph[2];
+    for (k = 0; k < 4u; k++)
+        ph[2 + k] = (uint32_t)v->s[4 + k];
+    tsvf_coef(&flt, cut, p[P_E5]);
+    for (i = 0; i < n; i++) {
+        int32_t side = 0, s;
+        for (k = 0; k < 6u; k++) {
+            side += osc_saw(ph[k], inc[k]);
+            ph[k] += inc[k];
+        }
+        s = mulq15(osc_saw(ph0, inc0), gc) + ((side * gs) >> 15);   /* |side| <= 6 x 32768: x gs fits */
+        ph0 += inc0;
+        if (nz)
+            s += mulq15((int32_t)(noise32(&nst) >> 17) - 16384, nz);
+        if (drv)
+            s = softclip(((s >> 2) * (drive >> 2)) >> 11);
+        s = soft_knee(analog_tap(&flt, fk, s >> 1, &ic1, &ic2, ft), 16000) * 2;
+        out[i] += voice_amp(s, m, i) * 2;
+    }
+    v->ph[0] = ph0;
+    v->ph[1] = ph[0];
+    v->ph[2] = ph[1];
+    for (k = 0; k < 4u; k++)
+        v->s[4 + k] = (int32_t)ph[2 + k];
+    v->s[0] = ic1;
+    v->s[1] = ic2;
+    v->s[2] = nst;
 }
 
 /* WAVE SYNC / SUB: OSC 1 a saw, OSC 2 the synced saw / the sub square; then noise, drive and the filter as
@@ -191,7 +266,9 @@ static __attribute__((noinline)) void analog_render_f(track_t *t, voice_t *v, in
 
 static void analog_render(track_t *t, voice_t *v, int32_t *out, uint32_t n, const vmod_t *m)
 {
-    if (t->p[P_E0] >= AW_SYNC)
+    if (t->p[P_E0] == AW_SUPER)
+        analog_render_s(t, v, out, n, m);
+    else if (t->p[P_E0] >= AW_SYNC)
         analog_render_x(t, v, out, n, m);
     else if (t->p[P_FTYPE])
         analog_render_f(t, v, out, n, m);
@@ -212,13 +289,21 @@ static const preset_t ANALOG_PRESETS[] = {
     {"BRASS", {0, 10, 64, 0, 45, 20, 10, 64}, {35, 70, 90, 45}, 40, 0, FX(0, 20, 20, 40), PAT(6)},
     {"WIND", {0, 0, 0, 90, 30, 90, 0, 0}, {60, 90, 60, 80}, 50, 0, FX(0, 30, 30, 70), PAT(5)},
     {"STRINGS", {0, 25, 64, 0, 70, 10, 0, 32}, {70, 90, 115, 90}, 5, 0, FX(0, 60, 20, 70), PAT(5)},
+    /* synthwave (WAVE SUPER, and SUB for the bass): appended, the twelve above keep their numbers */
+    {"SUPERSAW", {7, 40, 90, 0, 100, 15, 0, 64}, {2, 80, 110, 50}, 10, 0, FX(0, 30, 35, 45), PAT(6)},
+    {"WAVE PAD", {7, 30, 110, 4, 62, 10, 0, 32}, {75, 90, 115, 95}, 8, 0, FX(0, 70, 25, 85), PAT(5)},
+    {"80S BRASS", {7, 24, 70, 0, 50, 25, 10, 64}, {30, 70, 95, 45}, 45, 0, FX(0, 40, 25, 50), PAT(6)},
+    {"NEON LEAD", {7, 20, 60, 0, 85, 25, 20, 64}, {3, 70, 105, 55}, 20, 1, FX(0, 25, 55, 45), PAT(4)},
+    {"DREAM PLK", {7, 18, 70, 0, 35, 30, 0, 64}, {0, 85, 0, 70}, 55, 0, FX(0, 35, 60, 50), PAT(3)},
+    {"ARP WAVE", {7, 14, 50, 0, 55, 35, 0, 64}, {0, 70, 30, 40}, 50, 1, FX(0, 20, 60, 30), PAT(13)},
+    {"DRIVE BASS", {6, 4, 80, 0, 48, 35, 30, 64}, {0, 50, 70, 25}, 40, 1, FX(5, 0, 10, 10), PAT(2)},
 };
 
 static const engine_t ENG_ANALOG = {
     .name = "ANALOG",
     .page_title = {"OSC", "FLT"},
     .edit = {
-        {"WAVE", F_ENUM, 0, 6, 0, N_ANALOG_WAVE, 0},
+        {"WAVE", F_ENUM, 0, 7, 0, N_ANALOG_WAVE, 0},
         {"DTN", F_INT, 0, 127, 10, 0, "ct"},
         {"MIX", F_PCT, 0, 127, 64, 0, 0},
         {"NOIS", F_PCT, 0, 127, 0, 0, 0},
